@@ -19,6 +19,7 @@ Stages (--stage):
 --shared-expert (forward, backward): one shared expert, a dense SwiGLU MLP of the same widths on every local
 token, added to the routed result: unfused dense GEMMs through quack's interface in quack_ep (gemm_act, gemm;
 gemm_dact in the backward; quack's autotuned configs: tune them on an idle node), torch in nccl_seq; its FLOPs and weight grads (dw1s, dw2s) are counted and checked.
+In the forward its two GEMMs run on a side stream beside the routing step (they read only x).
 
 Methods:
   quack_ep  the fused operators. SM100: swap-AB (tokens on N, cu_seqlens_n), tile_M 256 x tile_N, cluster
@@ -277,15 +278,27 @@ def bench_shape(shape, t_local, rank, world_size, group, sync_hdl, device, args)
 
     if args.stage == "forward":
         flops = 2 * rows * H * n1 + 2 * rows * I * H + shared_flops
+        side = torch.cuda.Stream(device)  # the shared expert's; lives as long as the captured graph
 
         def run_quack_ep(x_t, s_t):
-            fc1(dispatch.prepare(x_t, topk))
+            if args.shared_expert:
+                # the shared expert reads only x: its two dense GEMMs run beside the routing step
+                # (memory is idle there), forked before it and joined before the add
+                main = torch.cuda.current_stream(device)
+                side.wait_stream(main)
+            dist_op_args = dispatch.prepare(x_t, topk)
+            if args.shared_expert:
+                with torch.cuda.stream(side):
+                    gemm_act(
+                        x_t, w1s_t, activation="swiglu", postact_out=a_shared, store_preact=False
+                    )
+                    gemm(a_shared, w2s_t, out=y_shared)
+            fc1(dist_op_args)
             fc2(a)
             sync_hdl.barrier(channel=1)  # every rank's drains have landed
             reduce_over_k(combine.slots, s_t, out)
-            if args.shared_expert:  # two dense GEMMs and an add into the routed output
-                gemm_act(x_t, w1s_t, activation="swiglu", postact_out=a_shared, store_preact=False)
-                gemm(a_shared, w2s_t, out=y_shared)
+            if args.shared_expert:
+                main.wait_stream(side)
                 out.add_(y_shared)
             return out
 
@@ -380,7 +393,8 @@ def bench_shape(shape, t_local, rank, world_size, group, sync_hdl, device, args)
             sync_hdl.barrier(channel=1)
             reduce_over_k(combine.slots, None, out)
             # the weight grads as varlen-K GEMMs over the packed rows
-            wgrad = dict(tile_M=128, tile_N=128, cluster_M=1, cluster_N=1, cu_seqlens_k=dispatch.cu)
+            # pinned like gemm_cfg: the row count is in the autotuner's key and changes every step
+            wgrad = dict(tile_M=256, tile_N=256, cluster_M=2, cluster_N=1, cu_seqlens_k=dispatch.cu)
             quack_gemm(dispatch.rows[:total].T, a_s[:total].T, dw2, None, None, **wgrad)
             quack_gemm(dh[:total].T, x_rows.T, dw1, None, None, **wgrad)
             if (

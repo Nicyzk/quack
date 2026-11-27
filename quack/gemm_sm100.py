@@ -32,6 +32,8 @@ from cutlass.cute.nvgpu.warp import (
     StMatrix16x8x8bOp,
 )
 from cutlass import Int32, Float32, Boolean, const_expr
+from cutlass.base_dsl.typing import GridConstant
+from cutlass.experimental.cuda.tensor_map import TensorMap
 from cutlass.utils import LayoutEnum
 from cutlass.cute.experimental import iket
 
@@ -54,6 +56,7 @@ from quack import layout_utils
 from quack import pipeline_checks
 import quack.copy_utils as copy_utils
 import quack.sm100_utils as quack_sm100_utils
+from quack.tensormap_manager import l2_promoted_tensormap, tensormap_desc_ptr
 from quack.epilogue.quantize_out import active_row_sfd_reqs
 from quack.layout_utils import tile_atom_to_shape_SF_strided
 
@@ -999,6 +1002,24 @@ class GemmSm100(GemmTmaBase):
                 tma_smem_layout.shape,
                 internal_type=(cutlass.TFloat32 if mA.element_type is Float32 else None),
             )
+        # swap-AB grouped GEMM: A is the weight stack, every expert's read once from DRAM per call
+        a_l2_tensormap = None
+        if const_expr(
+            varlen_n
+            and not (self.gather_A or varlen_k or self.blockscaled)
+            and self.a_dtype.width == 16
+            and self.a_major_mode == cute.nvgpu.OperandMajorMode.K
+        ):
+            a_shape = self.tiled_mma.partition_shape_A(cute.dice(self.mma_tiler, (1, None, 1)))
+            a_box_mk = (
+                cute.size(a_shape[0][0]) * a_shape[1],
+                cute.size(a_shape[0][1]) * a_shape[2],
+            )
+            a_l2_tensormap = l2_promoted_tensormap(
+                mA,
+                a_box_mk,
+                sm100_utils.get_smem_layout_atom_ab(self.a_major_mode, self.a_dtype, a_box_mk),
+            )
         # block_copy takes compiler-driven multicast metadata at the copy site,
         # so the TMA atom itself must stay the non-multicast variant here.
         b_op = cpasync.CopyBulkTensorTileG2SOp(self.cta_group)
@@ -1233,6 +1254,7 @@ class GemmSm100(GemmTmaBase):
             dist_op_args,
             mC_comm,
             mD_comm,
+            a_l2_tensormap,
         ).launch(
             grid=grid,
             block=[self.threads_per_cta, 1, 1],
@@ -1276,6 +1298,7 @@ class GemmSm100(GemmTmaBase):
         dist_op_args,
         mC_comm: Optional[cute.Tensor],
         mD_comm: Optional[cute.Tensor],
+        a_l2_tensormap: Optional[GridConstant[TensorMap]],
     ):
         """
         GPU device kernel performing the Persistent batched GEMM computation.
@@ -1461,6 +1484,9 @@ class GemmSm100(GemmTmaBase):
                 cute.arch.griddepcontrol_wait()
             if const_expr(self.realloc_regs):
                 cute.arch.setmaxregister_decrease(self.num_regs_other)
+            a_desc_kw = {}
+            if const_expr(a_l2_tensormap is not None):
+                a_desc_kw = {"tma_desc_ptr": tensormap_desc_ptr(a_l2_tensormap)}
             # Persistent tile scheduling loop
             tile_scheduler = TileSchedulerCls()
             work_tile = tile_scheduler.initial_work_tile_info()
@@ -1602,7 +1628,11 @@ class GemmSm100(GemmTmaBase):
                     # (MMA, MMA_M, MMA_K, RestK)
                     tCgA = thr_mma.partition_A(gA_mk)
                     copy_A = copy_utils.tma_get_block_copy_fn(
-                        tma_atom_a, src_tensor=tCgA, dst_tensor=sA, tma_multicast=a_tma_multicast
+                        tma_atom_a,
+                        src_tensor=tCgA,
+                        dst_tensor=sA,
+                        tma_multicast=a_tma_multicast,
+                        **a_desc_kw,
                     )
                 else:
                     # For varlen_m paths (TMA or cp.async): consume indices from
