@@ -5,7 +5,8 @@ sharded K/world_size per rank, every rank ends with the full (64, N).
 
 Methods:
   quack_ar_2shot  gemm() with dist_op=AllReduce: each rank reduces one stripe of every tile and commits it into
-                  every rank's D by multimem store (world_size <= 4 on the 64-row tile: a 16-row stripe floor)
+                  every rank's D by multimem store (the comm warp count follows the stripe: 2 warps for the
+                  8-row stripe of the 64-row tile at world_size 8)
   quack_ar_1shot  gemm() with dist_op=AllReduceLamport: the data is the flag, every rank reduces whole tiles
   nccl_seq        torch matmul then dist.all_reduce (the reference, timed last as the contention canary)
 
@@ -106,10 +107,7 @@ def bench_shape(m, n, k, dtype, rank, world_size, device, args):
         if best is not None:
             results[name] = best
 
-    if (
-        world_size <= 4
-    ):  # the 64-row tile's stripes are 64 / world_size rows; the comm frame needs 16
-        best_of("quack_ar_2shot", AllReduceRunner(m, n, dtype, TILE, TILE))
+    best_of("quack_ar_2shot", AllReduceRunner(m, n, dtype, TILE, TILE))
     best_of("quack_ar_1shot", AllReduceOneShotRunner(m, n, dtype, TILE))
     out = torch.empty(m, n, dtype=dtype, device=device)
 

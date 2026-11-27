@@ -139,6 +139,7 @@ class GemmSm90(GemmTmaBase):
     """
 
     arch = 90
+    max_comm_warps = 2  # a distributed operator's comm warps: the producer warp group's spare warps
     # Base (pre-refinement) C-load stage depth in _compute_stages: SM90's TMA
     # epilogue dispatch policy StagesC = min(EpiTiles, 4). SM120 overrides to
     # 2 (its CUTLASS builder uses StagesC = StagesD = min(EpiTiles, 2) — the
@@ -295,8 +296,12 @@ class GemmSm90(GemmTmaBase):
         self.num_ab_load_warps = 1 if not self.gather_A else 4
         self.ab_load_warp_id = self.mma_warp_groups * 4
         # comm warps ride the producer warp group's spare warps (SM90 has no room for a 4th group):
-        # up to 2 after the AB load warp
-        num_comm_warps = min(dist_op.num_warps, 2) if dist_op is not None else 0
+        # up to max_comm_warps after the AB load warp
+        num_comm_warps = (
+            dist_op.pick_num_comm_warps(self.cta_tile_shape_mnk, self.max_comm_warps)
+            if dist_op is not None
+            else 0
+        )
         first_comm = self.ab_load_warp_id + 1
         self.dist_op_setup(dist_op, range(first_comm, first_comm + num_comm_warps))
         if num_comm_warps:

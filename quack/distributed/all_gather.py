@@ -207,11 +207,12 @@ check below maps to one of them:
    its docstring has the proof that the skip is redundant, not unsafe.
 2. FORKED SIDE STREAMS LEFT DANGLING: capture_end requires every forked
    branch rejoined, but a plain per-call join bakes barrier_i ->
-   compute_{i+1} edges — the 1-buffer lockstep schedule. prepare() joins
+   compute_{i+1} edges — the 1-buffer lockstep schedule, the default
+   (capture_lockstep=True). With capture_lockstep=False prepare() joins
    and then RESTORES the pre-join capture dependency set, making the
    side-branch tails graph LEAVES (still inside the graph — replay N+1
    waits for every node of replay N — but off the captured critical
-   path). capture_lockstep=True keeps the join edges instead; both
+   path). Both
    schedules and their measurements are documented at the join site in
    prepare().
 3. HOST VALUES BAKE at capture. Designed away rather than checked: the
@@ -391,13 +392,14 @@ class AllGatherRunner:
         # its exact config (validate_ag_geometry).
         arrival_chunks: int = 1,
         # Captured-schedule choice, read at CAPTURE time (bakes per graph;
-        # flip the attribute between captures to mix). False = dep-restore:
-        # captured calls keep the eager schedule's 2-buffer skew slack.
-        # True = every captured call paced behind the cross-rank barrier
-        # (the 1-buffer-style schedule) — measured FASTER in uniform
-        # steady-state replay loops (TP4 1.5-5%), worse in theory under
-        # per-rank jitter (each call waits the fleet max). See prepare().
-        capture_lockstep: bool = False,
+        # flip the attribute between captures to mix). True (default) = every
+        # captured call paced behind the cross-rank barrier (the
+        # 1-buffer-style schedule) — measured faster in steady-state replay
+        # loops where the stage is transport-bound, equal where it is
+        # GEMM-bound, and independent of the captured call count.
+        # False = dep-restore: captured calls keep the eager schedule's
+        # 2-buffer skew slack. See prepare().
+        capture_lockstep: bool = True,
     ):
         self.group = group if group is not None else dist.group.WORLD
         self.rank = dist.get_rank(self.group)
@@ -869,9 +871,9 @@ class AllGatherRunner:
                 #   steady-state loops (TP4 1.5-5%, TP2 big shapes ~1-4%:
                 #   barrier pacing keeps send bursts out of peers' compute
                 #   windows, and with no skew to absorb the slack buys
-                #   nothing). Prefer under jitter-free replay loops; the
-                #   dep-restore default may flip after a quiet-window TP8
-                #   A/B.
+                #   nothing). The default: at qkv-8B TP4 it holds 231-239 us
+                #   from 2 to 200 captured calls while dep-restore slows
+                #   from 226-235 to 251-258; equal at gate_up-70B.
                 compute_stream = torch.cuda.current_stream(self.device)
                 if not self.capture_lockstep:
                     _, _, _, deps, _, num_deps = _check(
@@ -986,7 +988,7 @@ class BlockScaledAllGatherRunner(AllGatherRunner):
         a_format: str = "mxfp8_e4m3",
         group: dist.ProcessGroup | None = None,
         device: torch.device | None = None,
-        capture_lockstep: bool = False,
+        capture_lockstep: bool = True,
     ):
         fmt = BlockScaledFormat.from_name(a_format)
         # storage extent of one row, in container elements (all registered

@@ -420,9 +420,10 @@ def _run_rank():
     # final physical buffer. Neither arithmetic call-count parity nor global
     # device-epoch parity may be used to select gathered_a(). Distinct eager
     # and replay inputs make a wrong physical-buffer choice observable.
-    # capture_lockstep=True also covers the paced captured schedule
-    # (per-call join edges left in the graph) end to end.
-    parity_ag = AllGatherRunner(shard_m, k, dtype, device=device, capture_lockstep=True)
+    # capture_lockstep=False also covers the dep-restore captured schedule
+    # (side-branch tails left as graph leaves) end to end; the default
+    # (lockstep) is what every other captured case here runs.
+    parity_ag = AllGatherRunner(shard_m, k, dtype, device=device, capture_lockstep=False)
     parity_eager = torch.zeros(shard_m, k, dtype=dtype, device=device)
     parity_in = torch.zeros_like(parity_eager)
     parity_d = torch.empty(m_total, n, dtype=dtype, device=device)

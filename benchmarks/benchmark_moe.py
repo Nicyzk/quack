@@ -7,7 +7,8 @@ Stages (--stage):
   forward       x -> out: DispatchRunner.prepare (the x publish + one launch: top-k exchange, routing, walk), FC1
                 with SwiGLU and the pull fused, FC2 with the combine slot store fused, a barrier, reduce_over_k
                 with the router scores
-  dispatch_fc1  prepare + FC1 (--activation swiglu | relu_sq | none; --dtype bfloat16 | mxfp8_e4m3 | nvfp4)
+  dispatch_fc1  prepare + FC1 (--activation swiglu | geglu | relu_sq | none; --dtype bfloat16 | mxfp8_e4m3 |
+                nvfp4)
   fc2_combine   FC2 + combine + barrier + reduce_over_k with the RMSNorm statistic, rstd finalized (one
                 routing, a random FC2 input)
   backward      dout -> dx, dscores, dW1, dW2 (bfloat16, SwiGLU, SM100): prepare of dout + the FC2 dgrad with
@@ -17,7 +18,7 @@ Stages (--stage):
 
 --shared-expert (forward, backward): one shared expert, a dense SwiGLU MLP of the same widths on every local
 token, added to the routed result: unfused dense GEMMs through quack's interface in quack_ep (gemm_act, gemm;
-gemm_dact in the backward), torch in nccl_seq; its FLOPs and weight grads (dw1s, dw2s) are counted and checked.
+gemm_dact in the backward; quack's autotuned configs: tune them on an idle node), torch in nccl_seq; its FLOPs and weight grads (dw1s, dw2s) are counted and checked.
 
 Methods:
   quack_ep  the fused operators. SM100: swap-AB (tokens on N, cu_seqlens_n), tile_M 256 x tile_N, cluster
@@ -207,7 +208,8 @@ def bench_shape(shape, t_local, rank, world_size, group, sync_hdl, device, args)
     )
     combine = CombineRunner(t_local, K, H, bf16, max_rows, group=group)
     a = torch.empty(max_rows, n1 if activation is None else I, device=device, dtype=bf16)
-    w1_k = interleave_gate_up(w1, 8 if sm100 else 1) if activation == "swiglu" else w1_ref
+    gated = activation in gated_to_pytorch_fn_map
+    w1_k = interleave_gate_up(w1, 8 if sm100 else 1) if gated else w1_ref
     epi, sf_kw, x_in, x_ref = {}, {}, (x,), x
     if bs_format is not None:
         pts_w = pts_x = None
@@ -233,7 +235,7 @@ def bench_shape(shape, t_local, rank, world_size, group, sync_hdl, device, args)
     if activation is not None:
         mod = linear_act_mod(
             activation,
-            gated=activation in gated_to_pytorch_fn_map,
+            gated=gated,
             has_c=False,
             has_rowvec=False,
             has_colvec=False,
@@ -497,7 +499,9 @@ def main():
     )
     parser.add_argument("--t-local", type=int, nargs="+", default=[2048, 4096, 8192])
     parser.add_argument("--dtype", default="bfloat16", choices=["bfloat16", "mxfp8_e4m3", "nvfp4"])
-    parser.add_argument("--activation", default="swiglu", choices=["swiglu", "relu_sq", "none"])
+    parser.add_argument(
+        "--activation", default="swiglu", choices=["swiglu", "geglu", "relu_sq", "none"]
+    )
     parser.add_argument(
         "--tile-n", type=int, default=None, help="SM100 token block (default_tile_n)"
     )

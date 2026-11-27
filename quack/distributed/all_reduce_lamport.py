@@ -23,7 +23,12 @@ from cutlass.cutlass_dsl import any_, while_generate, yield_out
 from quack.compile_utils import make_fake_tensor
 from quack.cute_dsl_utils import mlir_namedtuple
 from quack.distributed.ptx import ld_relaxed_gpu_global_4xu32, st_weak_global_4xu32
-from quack.distributed.reduce_scatter import commit_subtile_local, frame, load_subtile
+from quack.distributed.reduce_scatter import (
+    commit_subtile_local,
+    frame,
+    load_subtile,
+    pick_num_comm_warps,
+)
 from quack.distributed.utils import d_cols, multicast_view, symm_alloc, torch_dtype_of
 from quack.gemm_base import DistOp
 
@@ -160,6 +165,11 @@ class AllReduceLamport(DistOp):
 
     def partial_tensor(self, dist_op_args):
         return dist_op_args.slots_mc
+
+    def pick_num_comm_warps(self, cta_tile_shape_mnk, max_warps: int) -> int:
+        """The most warps that tile the whole (cta_m, cta_n) tile."""
+        cta_m, cta_n = cta_tile_shape_mnk[0], cta_tile_shape_mnk[1]
+        return pick_num_comm_warps(self.partial_dtype, cta_m, cta_n, min(self.num_warps, max_warps))
 
     def epi_warp_shape_mnk(self, gemm):
         cta_m, cta_n = gemm.cta_tile_shape_mnk[0], gemm.cta_tile_shape_mnk[1]

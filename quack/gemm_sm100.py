@@ -210,6 +210,7 @@ class GemmSm100(GemmTmaBase):
     """
 
     arch = 100
+    max_comm_warps = 4  # a distributed operator's comm warps: one more warp group
 
     EpilogueArguments = GemmTmaBase.EpilogueArguments
     EpilogueParams = GemmTmaBase.EpilogueParams
@@ -318,7 +319,12 @@ class GemmSm100(GemmTmaBase):
         first_comm = (
             self.a_prefetch_warp_id if self.has_idx_prefetch else self.scheduler_warp_id
         ) + 1
-        num_comm_warps = dist_op.num_warps if dist_op is not None else 0
+        num_comm_warps = 0
+        if dist_op is not None:
+            cta_tile_m = self.mma_tiler[0] // (2 if self.use_2cta_instrs else 1)
+            num_comm_warps = dist_op.pick_num_comm_warps(
+                (cta_tile_m, *self.mma_tiler[1:]), self.max_comm_warps
+            )
         comm_warp_ids = range(first_comm, first_comm + num_comm_warps)
         self.dist_op_setup(dist_op, comm_warp_ids, static_schedule=not use_clc_persistence)
         self.num_epi_warps = len(self.epilog_warp_id)
@@ -368,8 +374,9 @@ class GemmSm100(GemmTmaBase):
                 )
             )
         )
-        # Multiple of 4 warps to increase/decrease number of registers
-        assert self.threads_per_cta % 128 == 0
+        # Multiple of 4 warps to increase/decrease number of registers (no reallocation: any warp count,
+        # e.g. an operator's 2 comm warps on a short stripe)
+        assert self.threads_per_cta % 128 == 0 or not self.realloc_regs
         # the epilogue's increase is served only by what this CTA's other warps release
         if self.realloc_regs:
             cap = 65536 // self.threads_per_cta // 8 * 8

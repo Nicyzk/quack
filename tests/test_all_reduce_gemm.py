@@ -102,30 +102,30 @@ def _run_rank():
             check(f"ar {tm}x{tn} c{cm} iter={it}", ar.d, full_ref(a, b), nccl_ar(a, b))
 
     # --- the decode shape: M = 64 tokens on the 64x64 one-CTA tile the paper's decode rows run (quack's tuner never
-    # proposes tile_m 64, so nothing else exercises it); world <= 4: a 64-row tile has a 16-row stripe floor ---
-    if world <= 4:
-        m_dec = 64
-        ar = AllReduceRunner(m_dec, n, dtype, 64, 64)
-        for it in range(NUM_ITERS):
-            torch.manual_seed(2500 + 10 * it + rank)
-            a = torch.randn(m_dec, k, dtype=dtype, device=device) / 8
-            b = torch.randn(n, k, dtype=dtype, device=device) / 8
-            gemm(
-                a,
-                b,
-                ar.d,
-                None,
-                None,
-                64,
-                64,
-                1,
-                1,
-                raster_order=raster,
-                dist_op=ar.op,
-                dist_op_args=ar.prepare(),
-            )
-            torch.cuda.synchronize(device)
-            check(f"ar decode 64x64 iter={it}", ar.d, full_ref(a, b), nccl_ar(a, b))
+    # proposes tile_m 64, so nothing else exercises it); the comm warp count follows the 64 / world row stripe
+    # (AllReduce.pick_num_comm_warps) ---
+    m_dec = 64
+    ar = AllReduceRunner(m_dec, n, dtype, 64, 64)
+    for it in range(NUM_ITERS):
+        torch.manual_seed(2500 + 10 * it + rank)
+        a = torch.randn(m_dec, k, dtype=dtype, device=device) / 8
+        b = torch.randn(n, k, dtype=dtype, device=device) / 8
+        gemm(
+            a,
+            b,
+            ar.d,
+            None,
+            None,
+            64,
+            64,
+            1,
+            1,
+            raster_order=raster,
+            dist_op=ar.op,
+            dist_op_args=ar.prepare(),
+        )
+        torch.cuda.synchronize(device)
+        check(f"ar decode 64x64 iter={it}", ar.d, full_ref(a, b), nccl_ar(a, b))
 
     # --- residual C, applied after the reduce: replicated, so rank-invariant ---
     ar = AllReduceRunner(m, n, dtype, tile_m, tile_n)
@@ -330,6 +330,20 @@ def _visible_gpus() -> str:
         return ",".join(free)
     except Exception:
         return ",".join(str(i) for i in range(torch.cuda.device_count()))
+
+
+def test_pick_num_comm_warps():
+    """The reducers run the most comm warps whose threads tile their stripe in whole 16-byte atoms, up to what
+    the kernel offers; no count fitting is an error, not a silent layout."""
+    from quack.distributed.reduce_scatter import AllReduce
+
+    assert AllReduce(0, 2).pick_num_comm_warps((128, 256, 0), 4) == 4
+    assert (
+        AllReduce(0, 8).pick_num_comm_warps((64, 64, 0), 4) == 2
+    )  # the decode tile's 8-row stripe
+    assert AllReduce(0, 2).pick_num_comm_warps((128, 256, 0), 2) == 2  # a kernel offering 2 (SM90)
+    with pytest.raises(ValueError, match="no comm warp count"):
+        AllReduce(0, 32).pick_num_comm_warps((64, 64, 0), 4)  # a 2-row stripe
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs >= 2 GPUs")

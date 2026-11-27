@@ -111,6 +111,11 @@ class DistOp:
     # (cu_seqlens_n: the swap-AB grouped GEMM); the host admits only a call of that shape
     ragged_dim = None
 
+    def pick_num_comm_warps(self, cta_tile_shape_mnk, max_warps: int) -> int:
+        """Host, in a kernel's constructor: how many of the max_warps comm warps this arch offers the
+        operator runs on this CTA tile. Default: all it asks for (num_warps)."""
+        return min(self.num_warps, max_warps)
+
     def smem_bytes(self, gemm) -> int:
         """Bytes off the A/B/epilogue stage budget (smem_struct's size)."""
         return 0

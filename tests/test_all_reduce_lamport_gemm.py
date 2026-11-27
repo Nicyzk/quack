@@ -109,30 +109,29 @@ def _run_rank():
             check(f"lamport{'+c' if has_c else ''} {tm}x{tn} c{cm} iter={it}", ar1.d, ref, base)
 
     # --- the decode shape: M = 64 tokens on the 64x64 one-CTA tile the paper's decode rows run (quack's tuner never
-    # proposes tile_m 64, so nothing else exercises it); world <= 4: a 64-row tile has a 16-row stripe floor ---
-    if world <= 4:
-        m_dec = 64
-        ar1 = AllReduceOneShotRunner(m_dec, n, dtype, 64)
-        for it in range(NUM_ITERS):
-            torch.manual_seed(6500 + 10 * it + rank)
-            a = torch.randn(m_dec, k, dtype=dtype, device=device) / 8
-            b = torch.randn(n, k, dtype=dtype, device=device) / 8
-            gemm(
-                a,
-                b,
-                ar1.d,
-                None,
-                None,
-                64,
-                64,
-                1,
-                1,
-                raster_order=raster,
-                dist_op=ar1.op,
-                dist_op_args=ar1.prepare(),
-            )
-            torch.cuda.synchronize(device)
-            check(f"lamport decode 64x64 iter={it}", ar1.d, full_ref(a, b), nccl_ar(a, b))
+    # proposes tile_m 64, so nothing else exercises it) ---
+    m_dec = 64
+    ar1 = AllReduceOneShotRunner(m_dec, n, dtype, 64)
+    for it in range(NUM_ITERS):
+        torch.manual_seed(6500 + 10 * it + rank)
+        a = torch.randn(m_dec, k, dtype=dtype, device=device) / 8
+        b = torch.randn(n, k, dtype=dtype, device=device) / 8
+        gemm(
+            a,
+            b,
+            ar1.d,
+            None,
+            None,
+            64,
+            64,
+            1,
+            1,
+            raster_order=raster,
+            dist_op=ar1.op,
+            dist_op_args=ar1.prepare(),
+        )
+        torch.cuda.synchronize(device)
+        check(f"lamport decode 64x64 iter={it}", ar1.d, full_ref(a, b), nccl_ar(a, b))
 
     # --- through an epilogue module ---
     cfg = GemmConfig(

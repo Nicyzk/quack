@@ -35,13 +35,30 @@ from quack.tile_scheduler import RasterOrderOption
 from quack.varlen_utils import VarlenManager
 
 
+def frame_threads(dtype, rows, cols, threads):
+    """(thr_m, thr_n): `threads` laid over a (rows, cols) frame in whole 16-byte atoms, n fastest; None
+    when they do not tile it."""
+    atom = 128 // dtype.width
+    thr_n = math.gcd(cols // atom, threads)
+    thr_m = threads // thr_n
+    return (thr_m, thr_n) if rows % thr_m == 0 and cols % (atom * thr_n) == 0 else None
+
+
+def pick_num_comm_warps(dtype, rows, cols, max_warps):
+    """The most comm warps, up to max_warps, whose threads tile a (rows, cols) frame (frame_threads)."""
+    for num_warps in range(max_warps, 0, -1):
+        if frame_threads(dtype, rows, cols, num_warps * cute.arch.WARP_SIZE) is not None:
+            return num_warps
+    raise ValueError(f"no comm warp count up to {max_warps} tiles a ({rows}, {cols}) frame")
+
+
 def frame(dtype, rows, cols, threads, subtile_atoms=8):
     """Thread layout over a (rows, cols) frame, 16-byte atoms n fastest, ~subtile_atoms atoms in flight per
     thread per subtile (the measured knee): (thr_shape, val_shape, chunk)."""
     atom = 128 // dtype.width
-    thr_n = math.gcd(cols // atom, threads)
-    thr_m = threads // thr_n
-    assert rows % thr_m == 0 and cols % (atom * thr_n) == 0, "the frame tiles over the threads"
+    thr_shape = frame_threads(dtype, rows, cols, threads)
+    assert thr_shape is not None, "the frame tiles over the threads"
+    thr_m, thr_n = thr_shape
     loop_m, loop_n = rows // thr_m, cols // (atom * thr_n)
     chunk = math.gcd(loop_m, max(1, subtile_atoms // loop_n))
     return (thr_m, thr_n), (1, atom), chunk
@@ -202,6 +219,14 @@ class ReduceScatter(DistOp):
 
     def partial_tensor(self, dist_op_args):
         return dist_op_args.partials
+
+    def pick_num_comm_warps(self, cta_tile_shape_mnk, max_warps: int) -> int:
+        """The most warps that tile this rank's (cta_m // world_size, cta_n) stripe."""
+        cta_m, cta_n = cta_tile_shape_mnk[0], cta_tile_shape_mnk[1]
+        assert cta_m % self.world_size == 0, "the tile's M splits into one stripe per rank"
+        return pick_num_comm_warps(
+            self.partial_dtype, cta_m // self.world_size, cta_n, min(self.num_warps, max_warps)
+        )
 
     def _stripe(self, gemm):
         """The comm threads' frame over this rank's (cta_m // world_size, cta_n) stripe of the tile:
