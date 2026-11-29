@@ -96,6 +96,7 @@ def bench_shape(m_total, n_local, k, dtype, rank, world_size, device, rounds, ar
             gemm_cfg["cluster_M"],
             gemm_cfg["cluster_N"],
             max_swizzle_size=args.swizzle,
+            is_dynamic_persistent=args.dynamic_persistent,
         )
 
     def ag_gemm(a, b, d):
@@ -111,6 +112,7 @@ def bench_shape(m_total, n_local, k, dtype, rank, world_size, device, rounds, ar
                 gemm_cfg["cluster_M"],
                 gemm_cfg["cluster_N"],
                 max_swizzle_size=args.swizzle,
+                is_dynamic_persistent=args.dynamic_persistent,
                 dist_op=AllGather(),
                 dist_op_args=ag_args,
             )
@@ -152,6 +154,7 @@ def bench_shape(m_total, n_local, k, dtype, rank, world_size, device, rounds, ar
             gemm_cfg["cluster_M"],
             gemm_cfg["cluster_N"],
             max_swizzle_size=args.swizzle,
+            is_dynamic_persistent=args.dynamic_persistent,
             dist_op=AllGather(),
             dist_op_args=AllGatherArguments(
                 flags=preflags, epoch=pre_epoch, num_shards=world_size, first_shard=rank
@@ -194,6 +197,7 @@ def bench_shape(m_total, n_local, k, dtype, rank, world_size, device, rounds, ar
         gemm_cfg["cluster_M"],
         gemm_cfg["cluster_N"],
         max_swizzle_size=args.swizzle,
+        is_dynamic_persistent=args.dynamic_persistent,
     )
     torch.cuda.synchronize(device)
     tol = (d2.float() - ref).abs().max().item() + 1e-4
@@ -205,7 +209,11 @@ def bench_shape(m_total, n_local, k, dtype, rank, world_size, device, rounds, ar
     table = torch.randn(m_total, n_local, dtype=dtype, device=device)
     postact = torch.empty(m_total, n_local // 2, dtype=dtype, device=device)
     swiglu = linear_act_mod("swiglu", gated=True, has_c=False, has_rowvec=False, has_colvec=False)
-    epi_cfg = dict(gemm_cfg, max_swizzle_size=args.swizzle)
+    epi_cfg = dict(
+        gemm_cfg,
+        max_swizzle_size=args.swizzle,
+        is_dynamic_persistent=args.dynamic_persistent,
+    )
 
     def run_quack_ag_swiglu(b=b, d=d):
         with ag.prepare(ag.next_local_slot()) as (a_buf, ag_args):
@@ -300,6 +308,7 @@ def main():
     parser.add_argument("--cluster-m", type=int, default=2)
     parser.add_argument("--cluster-n", type=int, default=1)
     parser.add_argument("--swizzle", type=int, default=8)
+    parser.add_argument("--dynamic-persistent", action="store_true", help="Dynamic persistent")
     parser.add_argument("--torch-fused", action="store_true")
     args = parser.parse_args()
 

@@ -18,7 +18,7 @@ import torch
 NUM_ITERS = 6  # exercises epoch monotonicity + double-buffer reuse
 
 
-def _ag_gemm(runner, a_shard, b, d=None):
+def _ag_gemm(runner, a_shard, b, d=None, dynamic_persistent=False):
     """Plain AG+GEMM (D = A_full @ B^T) through the prepare() context."""
     from quack.distributed import AllGather
     from quack.gemm import gemm as quack_gemm
@@ -28,7 +28,20 @@ def _ag_gemm(runner, a_shard, b, d=None):
     with runner.prepare(a_shard) as (a_full, ag_args):
         # world_size == 1 yields no flags: a plain GEMM
         dist_op = AllGather() if ag_args is not None else None
-        quack_gemm(a_full, b, d, None, None, 128, 256, 2, 1, dist_op=dist_op, dist_op_args=ag_args)
+        quack_gemm(
+            a_full,
+            b,
+            d,
+            None,
+            None,
+            128,
+            256,
+            2,
+            1,
+            is_dynamic_persistent=dynamic_persistent,
+            dist_op=dist_op,
+            dist_op_args=ag_args,
+        )
     return d
 
 
@@ -57,12 +70,14 @@ def _run_rank():
         if err > 2 * tol or gathered_err != 0:
             failures.append(f"rank{rank} {label}: err={err} tol={tol} gathered_err={gathered_err}")
 
-    for dtype, shard_m, n, k, delay_comm, chunks in [
-        (torch.bfloat16, 1024, 2048, 4096, False, 1),
-        (torch.bfloat16, 512, 1024, 8192, True, 1),  # late sends: gate must hold
-        (torch.bfloat16, 1024, 2048, 4096, False, 4),  # chunked sends
-        (torch.bfloat16, 2048, 1024, 4096, True, 8),  # chunked + late sends
-        (torch.float16, 2048, 3072, 2048, False, 2),
+    for dtype, shard_m, n, k, delay_comm, chunks, dynamic_persistent in [
+        (torch.bfloat16, 1024, 2048, 4096, False, 1, False),
+        (torch.bfloat16, 512, 1024, 8192, True, 1, False),  # late sends: gate must hold
+        (torch.bfloat16, 1024, 2048, 4096, False, 4, False),  # chunked sends
+        (torch.bfloat16, 2048, 1024, 4096, True, 8, False),  # chunked + late sends
+        (torch.float16, 2048, 3072, 2048, False, 2, False),
+        (torch.bfloat16, 1024, 2048, 4096, False, 1, True),  # dynamic persistent scheduler
+        (torch.bfloat16, 512, 1024, 8192, True, 1, True),  # dynamic persistent + late sends
     ]:
         torch.manual_seed(1234)  # same B on all ranks
         b = (torch.randn(n, k, dtype=dtype, device=device) / 8).contiguous()
@@ -86,7 +101,7 @@ def _run_rank():
                 with torch.cuda.stream(ag.push_stream):
                     torch.cuda._sleep(int(50e6))  # ~25 ms at 2 GHz
 
-            d = _ag_gemm(ag, a_shard, b)
+            d = _ag_gemm(ag, a_shard, b, dynamic_persistent=dynamic_persistent)
             torch.cuda.synchronize(device)
 
             err = (d.float() - ref).abs().max().item()
@@ -95,7 +110,7 @@ def _run_rank():
             if err > 2 * tol or gathered_err != 0:
                 failures.append(
                     f"rank{rank} dtype={dtype} shard_m={shard_m} n={n} k={k} chunks={chunks} "
-                    f"delay={delay_comm} iter={it}: err={err} tol={tol} "
+                    f"delay={delay_comm} dynamic={dynamic_persistent} iter={it}: err={err} tol={tol} "
                     f"gathered_err={gathered_err}"
                 )
     # --- Abstraction check: AllGather + GEMM+SiLU epilogue via the

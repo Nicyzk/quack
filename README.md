@@ -37,6 +37,7 @@ pip install 'quack-kernels[jax]'
 - 🦆 Hopper gemm + epilogue
 - 🦆 Blackwell gemm + epilogue
 - 🦆 Blackwell GeForce gemm + epilogue
+- 🦆 Multi-GPU fused gemm (Remora): all-gather, reduce-scatter, all-reduce, MoE dispatch + combine — see [docs/distributed.md](docs/distributed.md)
 
 ## Usage
 
