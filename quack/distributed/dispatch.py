@@ -276,14 +276,14 @@ class DispatchPull(DistOp):
         return gate
 
     def smem_bytes(self, gemm):
-        return stage_bytes(self.pull_chunk, cutlass.Uint8, self.num_warps)
+        return stage_bytes(self.pull_chunk, cutlass.Uint8, gemm.num_comm_warps)
 
     def smem_struct(self, gemm):
         class PullStorage:
             stage: cute.struct.Align[
-                cute.struct.MemRange[cutlass.Uint8, self.num_warps * self.pull_chunk], 128
+                cute.struct.MemRange[cutlass.Uint8, gemm.num_comm_warps * self.pull_chunk], 128
             ]
-            mbar: cute.struct.Align[cute.struct.MemRange[cutlass.Int64, self.num_warps], 8]
+            mbar: cute.struct.Align[cute.struct.MemRange[cutlass.Int64, gemm.num_comm_warps], 8]
 
         return cute.struct(PullStorage)
 
@@ -291,8 +291,9 @@ class DispatchPull(DistOp):
     def comm_warps(self, gemm, ctx, warp_idx: Int32, tidx: Int32):
         """The transfer warps: this CTA's share of the walk, rows into B, flags bumped as rows land."""
         chunk = self.pull_chunk
+        num_warps = gemm.num_comm_warps  # the warps this arch gave: the walk is split over them
         dist_op_args, smem = ctx.args, ctx.smem
-        stage = smem.stage.get_tensor(cute.make_layout((self.num_warps, chunk), stride=(chunk, 1)))
+        stage = smem.stage.get_tensor(cute.make_layout((num_warps, chunk), stride=(chunk, 1)))
         transfer_warp = warp_idx - gemm.comm_warp_ids[0]
         mbar = smem.mbar.data_ptr() + transfer_warp
         if tidx % 32 == Int32(0):
@@ -311,8 +312,8 @@ class DispatchPull(DistOp):
             dist_op_args.flags,
             stage[transfer_warp, None],
             mbar,
-            cta * Int32(self.num_warps) + transfer_warp,
-            num_ctas * Int32(self.num_warps),
+            cta * Int32(num_warps) + transfer_warp,
+            num_ctas * Int32(num_warps),
             tidx % 32,
             self.flag_batch,
             self.sf_words,

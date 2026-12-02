@@ -293,7 +293,9 @@ def test_gemm_combine_scheduler_is_the_operators():
 
     device = torch.device("cuda")
     H, cu, act, w2, d, args = _problem(device)
-    with pytest.raises(AssertionError, match="tile counter"):
+    with pytest.raises(
+        AssertionError, match="tile counter|semaphore in GMEM"
+    ):  # SM100 | SM90's refusal
         _combine_gemm(
             "m",
             cu,

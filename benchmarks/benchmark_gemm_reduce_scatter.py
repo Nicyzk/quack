@@ -6,7 +6,8 @@ with its M/world_size slab of the full-K product.
 Methods:
   quack_rs     gemm() with dist_op=ReduceScatter: the GEMM's epilogue warps store raw partials, the comm warps
                reduce them with multimem loads and commit the slab; sweep of the paper's tiles (256x256 and
-               256x512, cluster (2,1), static schedule) x swizzle 1 / 8, the best reported with its config
+               256x512, cluster (2,1), static schedule; SM90: 128x256 and 256x256) x swizzle 1 / 8, the best
+               reported with its config
   quack_rs_rms the same with the residual and the RMSNorm statistic fused (gemm_rms's epilogue,
                sq_reduce_mod, in the comm warps after the reduce): D = (slab + residual) * weight and the
                per-tile squared-sum partials, rstd finalized by rms_final_reduce; the same sweep
@@ -41,7 +42,7 @@ from quack.distributed.reduce_scatter import ReduceScatterRunner
 from quack.cute_dsl_utils import get_device_capacity
 from quack.epilogue.library import sq_reduce_mod
 from quack.gemm import gemm as quack_gemm
-from quack.gemm_config import GemmConfig, blockscaled_config_ok
+from quack.gemm_config import GemmConfig, blockscaled_config_ok, cta_tile_shape_m
 from quack.rms_final_reduce import rms_final_reduce
 from quack.rmsnorm import rmsnorm_ref
 
@@ -54,6 +55,7 @@ DEFAULT_SHAPES = [
     (16384, 53248),  # Llama 405B down
 ]  # (N, K) global
 TILES = ((256, 256, 2), (256, 512, 2))  # (tile_M, tile_N, cluster_M): the paper's two configs
+TILES_SM90 = ((128, 256, 2), (256, 256, 2))  # the SM90 MMA's N is at most 256
 SWIZZLES = (1, 8)
 
 
@@ -126,7 +128,7 @@ def bench_shape(m, n, k, bs_format, rank, world_size, device, args):
 
     results = {}
     best = {}  # per quack method: every (tile, swizzle) config, the best kept with its label
-    for tile_m, tile_n, cluster_m in TILES:
+    for tile_m, tile_n, cluster_m in TILES_SM90 if capacity == 9 else TILES:
         if n % tile_n or m % (world_size * tile_m):
             continue
         config = GemmConfig(
@@ -134,7 +136,8 @@ def bench_shape(m, n, k, bs_format, rank, world_size, device, args):
         )
         if blockscaled and not blockscaled_config_ok(config):
             continue
-        rs = ReduceScatterRunner(m, n, dtype, tile_m // cluster_m, tile_n)  # flags are per CTA tile
+        cta_m = cta_tile_shape_m(tile_m, cluster_m, capacity, blockscaled)
+        rs = ReduceScatterRunner(m, n, dtype, cta_m, tile_n)  # flags are per CTA tile
         partials = torch.zeros(slab, n // tile_n, dtype=torch.float32, device=device)
         sets = l2_rotate_arg_sets_dist(*quack_in)
         for sw in SWIZZLES:

@@ -29,7 +29,7 @@ def _run_rank():
     from quack.epilogue.library import identity_epi, linear_act_mod, sq_reduce_mod
     from quack.epilogue.ops import ColVecLoad, RowVecLoad, RowVecReduce
     from quack.gemm import gemm
-    from quack.gemm_config import GemmConfig
+    from quack.gemm_config import GemmConfig, cta_tile_shape_m
     from quack.rms_final_reduce import rms_final_reduce
     from quack.tile_scheduler import RasterOrderOption
 
@@ -79,13 +79,11 @@ def _run_rank():
         dist.reduce_scatter_single(out, a @ b.T)
         return out
 
-    # --- D only, back-to-back launches, at the one-CTA tile and (SM100) the benched 2-CTA tile: the stripe each
-    # comm warp group reduces is tile_m / world rows ---
-    tiles = [(tile_m, tile_n, 1)] + ([(256, 256, 2)] if sm100 else [])
-    for tm, tn, cm in tiles:
-        rs = ReduceScatterRunner(
-            m, n, dtype, tm // cm, tn
-        )  # the flags are per CTA tile: tile_M / cluster_M
+    # --- D only, back-to-back launches, at the one-CTA tile and the benched cluster (2,1) tile: the stripe
+    # each comm warp group reduces is cta_m / world rows ---
+    for tm, tn, cm in [(tile_m, tile_n, 1), (256, 256, 2)]:
+        # the flags are per CTA tile: tile_M / 2 under SM100's 2-CTA MMA, tile_M on SM90
+        rs = ReduceScatterRunner(m, n, dtype, cta_tile_shape_m(tm, cm, capacity[0]), tn)
         for it in range(NUM_ITERS):
             a, b = operands(1000 + 10 * it)
             gemm(

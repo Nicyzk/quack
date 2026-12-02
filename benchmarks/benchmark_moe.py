@@ -7,8 +7,8 @@ Stages (--stage):
   forward       x -> out: DispatchRunner.prepare (the x publish + one launch: top-k exchange, routing, walk), FC1
                 with SwiGLU and the pull fused, FC2 with the combine slot store fused, a barrier, reduce_over_k
                 with the router scores
-  dispatch_fc1  prepare + FC1 (--activation swiglu | geglu | relu_sq | none; --dtype bfloat16 | mxfp8_e4m3 |
-                nvfp4)
+  dispatch_fc1  the x publish + barrier + flag reset + FC1 on one routing, built at setup as every arm's
+                (--activation swiglu | geglu | relu_sq | none; --dtype bfloat16 | mxfp8_e4m3 | nvfp4)
   fc2_combine   FC2 + combine + barrier + reduce_over_k with the RMSNorm statistic, rstd finalized (one
                 routing, a random FC2 input)
   backward      dout -> dx, dscores, dW1, dW2 (bfloat16, SwiGLU, SM100): prepare of dout + the FC2 dgrad with
@@ -315,7 +315,14 @@ def bench_shape(shape, t_local, rank, world_size, group, sync_hdl, device, args)
         flops = 2 * rows * H * n1
 
         def run_quack_ep(*x_t):
-            fc1(dispatch.prepare(x_t[0], topk, *x_t[1:]))
+            # the routing is setup (the prepare above), as every arm's: publish, barrier, reset, the GEMM
+            dispatch.x.copy_(x_t[0])
+            if len(x_t) > 1:
+                dispatch.x_sf.copy_(x_t[1])
+            sync_hdl.barrier(channel=1)  # orders the publish for the peers' pulls
+            dispatch.args.flags.zero_()
+            dispatch.sem.zero_()
+            fc1(dispatch.args)
             return a[:total]
 
         def run_nccl_seq(*x_t):  # bfloat16 in every --dtype
