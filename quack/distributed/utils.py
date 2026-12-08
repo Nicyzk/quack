@@ -8,7 +8,16 @@ import torch
 import torch.distributed as dist
 import torch.distributed._symmetric_memory as symm_mem
 
+import cutlass.cute as cute
+
+from quack.compile_utils import make_fake_tensor
 from quack.cute_dsl_utils import torch2cute_dtype_map
+
+
+def fake_sym_tensor(dtype, ndim=1, divisibility=1):
+    """A fake tensor of symbolic extents for cute.compile."""
+    shape = tuple(cute.sym_int() for _ in range(ndim))
+    return make_fake_tensor(dtype, shape, leading_dim=ndim - 1, divisibility=divisibility)
 
 
 def symm_alloc(shape, dtype, group=None, zero=False):

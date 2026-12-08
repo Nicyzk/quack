@@ -9,7 +9,7 @@ persistent GEMM through four hooks and inherits its speed, data formats (bf16, m
 hand-tuned fused kernels: up to 1.14× over ParallelKittens on tensor parallelism, and up to 1.16× and 1.43× over
 DeepGEMM MegaMoE and Mixture-of-Kittens megakernels on expert parallelism.
 
-See the [blogpost](../media/XXXX-XX-XX-remora.md) for the design.
+See the [blogpost](https://dao-lab.ai/blog/2026/remora/) for the design.
 
 ## Usage
 
@@ -54,7 +54,7 @@ to its NCCL baseline (the paper's tables); the tests (`tests/`) cover the suppor
 ```bibtex
 @article{remora2026,
   title={Remora: Fast and Composable Multi-GPU Fused Kernels on Expert-Written GEMMs},
-  author={TODO},
+  author={Yap, Nicholas and Guo, Wentao and Nguyen, Phuong and Dao, Tri},
   journal={arXiv preprint arXiv:XXXX.XXXXX},
   year={2026}
 }

@@ -4,7 +4,7 @@ combine.py) fused into the grouped expert GEMMs vs NCCL all-to-all + torch group
 each holding E / world_size experts; uniform top-k routing seeded per rank.
 
 Stages (--stage):
-  forward       x -> out: DispatchRunner.prepare (the x publish + one launch: top-k exchange, routing, walk), FC1
+  forward       x -> out: DispatchRunner.prepare (the x publish + one launch: top-k exchange, routing, pull list), FC1
                 with SwiGLU and the pull fused, FC2 with the combine slot store fused, a barrier, reduce_over_k
                 with the router scores
   dispatch_fc1  the x publish + barrier + flag reset + FC1 on one routing, built at setup as every arm's

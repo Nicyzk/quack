@@ -1,87 +1,88 @@
-# 🦆 QuACK: A Quirky Assortment of CuTe Kernels 🦆
+# Remora: Fast and Composable Multi-GPU Fused Kernels on Expert-Written GEMMs
 
-Kernels are written in the [CuTe-DSL](https://docs.nvidia.com/cutlass/latest/media/docs/pythonDSL/cute_dsl_general/dsl_introduction.html).
+**Remora** composes multi-GPU fused kernels from [QuACK](https://github.com/Dao-AILab/quack)'s expert-written
+GEMMs. Each communication collective (all-gather, reduce-scatter, all-reduce, MoE dispatch and combine) is a
+distributed operator that attaches to the persistent GEMM through four hooks and inherits its speed, data formats
+(bf16, mxfp8, nvfp4) and epilogue fusion (SwiGLU, RMSNorm, ...), on Hopper and Blackwell GPUs. In bf16, kernels
+built with Remora match and often exceed hand-tuned fused kernels: up to 1.14× over ParallelKittens on tensor
+parallelism, and up to 1.16× and 1.43× over DeepGEMM MegaMoE and Mixture-of-Kittens megakernels on expert
+parallelism.
 
-## Installation
+See the [blogpost](https://dao-lab.ai/blog/2026/remora/) for the design.
 
-``` bash
-# For CUDA 12.9:
-pip install quack-kernels
-
-# For CUDA 13.x:
-pip install 'quack-kernels[cu13]' --extra-index-url https://download.pytorch.org/whl/cu130
-
-# Do not use uv for CUDA 13.x installs yet: it can race/install
-# nvidia-cutlass-dsl[cu13] in the wrong order (NVIDIA/cutlass#3259):
-# https://github.com/NVIDIA/cutlass/issues/3259
-
-# Optional: install NVIDIA matmul heuristics for better untuned GEMM configs
-pip install 'quack-kernels[heuristics]'
-
-# Optional: JAX bindings (pulls in jax and jax-tvm-ffi)
-pip install 'quack-kernels[jax]'
-```
+This repository is a fork of [QuACK](https://github.com/Dao-AILab/quack) with Remora added in
+`quack/distributed/`; the package is still `quack`.
 
 ## Requirements
 
-- H100, B200/B300, or RTX 50 GPU
+- H100 or B200/B300 GPUs, one rank per GPU
 - CUDA toolkit 12.9+
 - Python 3.12
 
-## Kernels 🐥
+## Installation
 
-- 🦆 RMSNorm forward + backward
-- 🦆 Softmax forward + backward
-- 🦆 Cross entropy forward + backward
-- 🦆 Layernorm forward + backward
-- 🦆 Hopper gemm + epilogue
-- 🦆 Blackwell gemm + epilogue
-- 🦆 Blackwell GeForce gemm + epilogue
-- 🦆 Multi-GPU fused gemm (Remora): all-gather, reduce-scatter, all-reduce, MoE dispatch + combine — see [docs/distributed.md](docs/distributed.md)
+Install into a fresh environment: this replaces an installed `quack-kernels`.
+
+```bash
+git clone --branch remora-v1 https://github.com/Nicyzk/remora && cd remora
+
+# For CUDA 12.9:
+pip install -e .
+
+# For CUDA 13.x (use pip, not uv: https://github.com/NVIDIA/cutlass/issues/3259):
+pip install -e '.[cu13]' --extra-index-url https://download.pytorch.org/whl/cu130
+```
 
 ## Usage
 
+A fused GEMM + reduce-scatter is the GEMM call plus the operator and its arguments:
+
+```python
+from quack.distributed import ReduceScatterRunner
+from quack.gemm import gemm
+
+rs = ReduceScatterRunner(M, N, torch.bfloat16, tile_M, tile_N)  # owns the symmetric buffers
+gemm(A, B, rs.d, None, None, tile_M, tile_N, 1, 1,
+     dist_op=rs.op, dist_op_args=rs.prepare())  # rs.d = this rank's slab of the reduced product
 ```
-from quack import rmsnorm, softmax, cross_entropy
-```
 
-JAX bindings are also available for some kernels (see [docs/jax.md](docs/jax.md)):
+The data format and the epilogue are the GEMM's own arguments, unchanged by the operator: the examples below
+run the same call on mxfp8 operands with a fused residual + RMSNorm, and an MoE dispatch on nvfp4 tokens with
+a fused ReLU^2.
 
-```
-from quack.softmax_jax import softmax
-```
+## Examples
 
-## Documentations
-
-- [JAX interface](docs/jax.md) — optional `jax` + `jax-tvm-ffi` bindings, see `quack/softmax_jax.py` for an example.
-
-[2025-07-10] We have a comprehensive
-[blogpost](media/2025-07-10-membound-sol.md) on how to get memory-bound kernels
-to speed-of-light, right in the comfort of Python thanks to the [CuTe-DSL](https://docs.nvidia.com/cutlass/media/docs/pythonDSL/cute_dsl_general/dsl_introduction.html).
-
-## Performance
-
-<div align="center">
-<figure>
-  <img
-  src="media/bf16_kernel_benchmarks_single_row.svg"
-  >
-</figure>
-</div>
-
-See our [blogpost](media/2025-07-10-membound-sol.md) for the details.
-
-## Development
-
-To set up the development environment:
+One rank per GPU, from the repository root (Blackwell):
 
 ```bash
-pip install -e '.[dev]'
-pre-commit install
+torchrun --nproc_per_node=8 examples/example_gemm_reduce_scatter.py  # TP: mxfp8 GEMM + reduce-scatter + RMSNorm
+torchrun --nproc_per_node=8 examples/example_dispatch_fc1.py         # EP: nvfp4 MoE dispatch + FC1 + ReLU^2
+```
 
-# For CUDA 13.x:
-pip install 'quack-kernels[dev,cu13]' --extra-index-url https://download.pytorch.org/whl/cu130
+## Operators, benchmarks and tests
 
-# Do not use uv for CUDA 13.x installs yet; use pip instead.
-# See https://github.com/NVIDIA/cutlass/issues/3259
+The operators live in `quack/distributed/`. Each benchmark (`benchmarks/`) runs the base bf16 fused kernel next
+to its NCCL baseline (the paper's tables); the tests (`tests/`) cover the supported formats and epilogues:
+
+| Operator | Benchmark | Tests |
+|---|---|---|
+| all-gather + GEMM | `benchmark_all_gather_gemm.py`, `benchmark_blockscaled_all_gather_gemm.py` | `test_distributed_gemm.py`, `test_blockscaled_distributed_gemm.py` |
+| GEMM + reduce-scatter | `benchmark_gemm_reduce_scatter.py` | `test_reduce_scatter_gemm.py` |
+| GEMM + all-reduce | `benchmark_gemm_all_reduce.py` | `test_all_reduce_gemm.py`, `test_all_reduce_lamport_gemm.py` |
+| MoE dispatch + combine | `benchmark_moe.py` | `test_gemm_dispatch.py`, `test_gemm_combine.py`, `test_moe_backward.py` |
+
+Each benchmark runs under `torchrun`, for example:
+
+```bash
+torchrun --nproc_per_node=8 benchmarks/benchmark_gemm_reduce_scatter.py --m 16384
+```
+
+## Citation
+
+```bibtex
+@article{remora2026,
+  title={Remora: Fast and Composable Multi-GPU Fused Kernels on Expert-Written GEMMs},
+  author={Yap, Nicholas and Guo, Wentao and Nguyen, Phuong and Dao, Tri},
+  year={2026}
+}
 ```

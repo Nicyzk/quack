@@ -10,8 +10,8 @@ Package layout:
   scale-factor lane under the same arrival flags, for blockscaled GEMMs)
 - reduce_scatter.py: ReduceScatter and AllReduce (two-shot), their bundles and runners
 - all_reduce_lamport.py: AllReduceLamport (one-shot all-reduce), its bundle and runner
-- dispatch.py, dispatch_walk.py: DispatchPull (MoE dispatch into a grouped GEMM's token operand), its bundle,
-  DispatchRunner and the device routing kernel its prepare() launches
+- dispatch.py, dispatch_prepare.py: DispatchPull (MoE dispatch into a grouped GEMM's token operand), its bundle,
+  DispatchRunner and the kernel its prepare() launches (the routing and the pull list)
 - combine.py: CombineStore (MoE combine out of a grouped GEMM's epilogue), its bundle and runner
 - reduce_over_k.py, reduce_over_k_epilogue.py: the combine's sum over a token's K slots (a single-GPU kernel)
   and its fused epilogues
