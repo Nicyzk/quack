@@ -5,8 +5,46 @@ from dataclasses import dataclass
 
 import cutlass
 import cutlass.cute as cute
-from cutlass.cutlass_dsl import Boolean, const_expr, Int32
+from cutlass.cutlass_dsl import Boolean, const_expr, Int32, Int64
+from cutlass.cute.nvgpu.tcgen05 import SmemLayoutAtomKind
+from cutlass.experimental.cuda.tensor_map import (
+    TensorMap,
+    TensorMapL2Promotion,
+    TensorMapSwizzle,
+    create_tensor_map_tiled_from_view,
+)
 from cutlass.tensor_utils import TensorMapUpdateMode, TensorMapManager
+
+_K_MAJOR_SWIZZLE = {
+    SmemLayoutAtomKind.K_INTER: TensorMapSwizzle.none,
+    SmemLayoutAtomKind.K_SW32: TensorMapSwizzle.s32b,
+    SmemLayoutAtomKind.K_SW64: TensorMapSwizzle.s64b,
+    SmemLayoutAtomKind.K_SW128: TensorMapSwizzle.s128b,
+}
+
+
+def l2_promoted_tensormap(
+    tensor_mkl: cute.Tensor, box_mk, atom_kind: SmemLayoutAtomKind
+) -> TensorMap:
+    """Host: the K-major (m, k, l) operand's tiled tensormap with L2 promotion 256B (the TMA atom builder
+    encodes 128B), on its atom's box and swizzle: the tma_desc_ptr of that atom's copies."""
+    return create_tensor_map_tiled_from_view(
+        tensor_mkl,
+        box_dims=(*box_mk, 1),
+        stride_order=(1, 0, 2),
+        swizzle=_K_MAJOR_SWIZZLE[atom_kind],
+        l2_promotion=TensorMapL2Promotion.l2_256b,
+    )
+
+
+def tensormap_desc_ptr(tensor_map: TensorMap) -> cute.Pointer:
+    """Kernel: a host-built tensormap (a GridConstant parameter) as a TMA copy's tma_desc_ptr."""
+    ptr = cute.make_ptr(
+        Int64, tensor_map.get_ptr().ir_value(), cutlass.AddressSpace.gmem, assumed_align=64
+    )
+    return TensorMapManager(TensorMapUpdateMode.GMEM, 64).get_tensormap_ptr(
+        ptr, cutlass.AddressSpace.generic
+    )
 
 
 @dataclass(frozen=True)
