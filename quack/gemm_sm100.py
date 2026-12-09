@@ -15,7 +15,6 @@ from quack.umma_dynamic import (
     instr_desc_f16,
     instr_desc_mxf4nvf4,
     instr_desc_mxf8f6f4,
-    smem_desc_sw128_k,
     tcgen05_fence_after_thread_sync,
     umma_f16_2sm,
     umma_mxf4nvf4_2sm,
@@ -486,6 +485,8 @@ class GemmSm100(GemmTmaBase):
             and kind in (MmaKind.F8F6F4, MmaKind.MXF8F6F4, MmaKind.MXF4NVF4)
             # varlen_k groups may end mid wide instruction, whose pad scale is arbitrary.
             and not (kind is MmaKind.MXF8F6F4 and self.varlen_k)
+            # varlen_n's runtime-N instructions (umma_dynamic) are the 256-bit forms.
+            and not self.varlen_n
             # TMA-unpacked fp4/fp6 operands give wrong results with the 512-bit forms.
             and not (self.a_unpack or self.b_unpack)
             and self.mma_tiler[0] == (256 if self.use_2cta_instrs else 128)
@@ -2184,6 +2185,7 @@ class GemmSm100(GemmTmaBase):
                     if k_tile_start + k_tile_cnt != k_tile_total:
                         sf_valid_insts = Int32(0)
                 iket.range_push("mma")
+                n_inst = None
                 if const_expr(varlen_manager.varlen_n):
                     # varlen_n: the tile's MMAs at the block's rows rounded to 16, a runtime N
                     n_valid = varlen_manager.block_n_valid(
@@ -2192,41 +2194,26 @@ class GemmSm100(GemmTmaBase):
                         self.cta_tile_shape_mnk[1],
                         self.varlen_n_granule,
                     )
-                    ab_consumer_state, acc_producer_state = self.mma_dynamic_n(
-                        ab_pipeline,
-                        acc_pipeline,
-                        ab_consumer_state,
-                        acc_producer_state,
-                        sA_mma,
-                        sB,
-                        tCtAcc.iterator.toint(),
-                        k_tile_cnt,
-                        is_leader_cta,
-                        self.varlen_n_inst(n_valid),
-                        tCtSFA,
-                        tCtSFB_mma,
-                        copy_s2t_sfa,
-                        copy_s2t_sfb,
-                    )
-                else:
-                    ab_consumer_state, acc_producer_state, tiled_mma = self.mma(
-                        ab_pipeline,
-                        acc_pipeline,
-                        ab_consumer_state,
-                        acc_producer_state,
-                        tiled_mma,
-                        tCrA,
-                        tCrB,
-                        tCtAcc,
-                        k_tile_cnt,
-                        is_leader_cta,
-                        cta_rank_in_cluster,
-                        tCtSFA,
-                        tCtSFB_mma,
-                        copy_s2t_sfa,
-                        copy_s2t_sfb,
-                        sf_valid_insts,
-                    )
+                    n_inst = self.varlen_n_inst(n_valid)
+                ab_consumer_state, acc_producer_state, tiled_mma = self.mma(
+                    ab_pipeline,
+                    acc_pipeline,
+                    ab_consumer_state,
+                    acc_producer_state,
+                    tiled_mma,
+                    tCrA,
+                    tCrB,
+                    tCtAcc,
+                    k_tile_cnt,
+                    is_leader_cta,
+                    cta_rank_in_cluster,
+                    tCtSFA,
+                    tCtSFB_mma,
+                    copy_s2t_sfa,
+                    copy_s2t_sfb,
+                    sf_valid_insts,
+                    n_inst,
+                )
                 iket.range_pop()
                 # Advance to next tile
                 tile_scheduler.advance_to_next_work()
@@ -2796,98 +2783,45 @@ class GemmSm100(GemmTmaBase):
         return cutlass.max(cute.ceil_div(n_valid, 16) * 16, Int32(16))
 
     @cute.jit
-    def mma_dynamic_n(
+    def umma_dynamic_n(
         self,
-        ab_pipeline: cutlass.pipeline.PipelineAsync,
-        acc_pipeline: cutlass.pipeline.PipelineAsync,
-        ab_consumer_state: cutlass.pipeline.PipelineState,
-        acc_producer_state: cutlass.pipeline.PipelineState,
-        sA: cute.Tensor,
-        sB: cute.Tensor,
-        tmem_addr: Int32,
-        k_tile_cnt: Int32,
-        is_leader_cta: Boolean,
+        acc: cute.Tensor,
+        tCrA: cute.Tensor,
+        tCrB: cute.Tensor,
         n_inst: Int32,
+        accumulate: Int32,
         tCtSFA: Optional[cute.Tensor] = None,
         tCtSFB: Optional[cute.Tensor] = None,
-        copy_s2t_sfa: Optional[Callable] = None,
-        copy_s2t_sfb: Optional[Callable] = None,
-    ) -> Tuple[cutlass.pipeline.PipelineState, cutlass.pipeline.PipelineState]:
-        """mma() for a varlen_n tile: the same waits, release and accumulator handoff, the MMAs
-        issued as tcgen05.mma.cta_group::2 (kind::f16, or kind::mxf8f6f4 / kind::mxf4nvf4
-        .block_scale with the k-block's SF tmem addresses when blockscaled) with a runtime
-        instruction descriptor of N = n_inst on hand-built SW128 K-major descriptors over this
-        CTA's stage (the pair's MMA reads each CTA's first n_inst / 2 B rows)."""
-        a_stage0, b_stage0 = sA[None, None, None, 0], sB[None, None, None, 0]
-        a_base, b_base = a_stage0.iterator.toint(), b_stage0.iterator.toint()
-        a_stage_bytes = cute.size_in_bytes(self.a_dtype, a_stage0.layout)
-        b_stage_bytes = cute.size_in_bytes(self.b_dtype, b_stage0.layout)
-        k_blk_bytes = (
-            self.mma_inst_shape_mnk[2] * self.a_dtype.width // 8
-        )  # one MMA's K inside the swizzle row
-        num_k_blocks = self.cta_tile_shape_mnk[2] // self.mma_inst_shape_mnk[2]
-        fp4 = const_expr(self.a_dtype is cutlass.Float4E2M1FN)
-        umma_blockscaled = umma_mxf4nvf4_2sm if fp4 else umma_mxf8f6f4_2sm
-        if const_expr(self.blockscaled):
-            if const_expr(fp4):
-                idesc = instr_desc_mxf4nvf4(n_inst, self.mma_tiler[0])
+    ):
+        """cute.gemm(tiled_mma, acc, tCrA, tCrB, acc) at a runtime N: the same operands (the
+        k-block's smem descriptors, the accumulator, its SF tmem when blockscaled), issued as
+        tcgen05.mma.cta_group::2 with an instruction descriptor of N = n_inst (the pair's MMA
+        reads each CTA's first n_inst / 2 B rows)."""
+        tmem_addr = acc.iterator.toint()
+        a_desc = tcgen05.smem_descriptor_to_int(tCrA.iterator)
+        b_desc = tcgen05.smem_descriptor_to_int(tCrB.iterator)
+        with cute.arch.elect_one():
+            if const_expr(self.blockscaled):
+                sfa_addr = tCtSFA.iterator.toint()
+                sfb_addr = tCtSFB.iterator.toint()
+                if const_expr(self.a_dtype is cutlass.Float4E2M1FN):
+                    idesc = instr_desc_mxf4nvf4(n_inst, self.mma_tiler[0])
+                    umma_mxf4nvf4_2sm(
+                        tmem_addr, a_desc, b_desc, idesc, sfa_addr, sfb_addr, accumulate
+                    )
+                else:
+                    idesc = instr_desc_mxf8f6f4(n_inst, self.mma_tiler[0])
+                    umma_mxf8f6f4_2sm(
+                        tmem_addr, a_desc, b_desc, idesc, sfa_addr, sfb_addr, accumulate
+                    )
             else:
-                idesc = instr_desc_mxf8f6f4(n_inst, self.mma_tiler[0])
-        else:
-            idesc = instr_desc_f16(
-                n_inst,
-                self.mma_tiler[0],
-                self.a_dtype == cutlass.BFloat16,
-                self.b_dtype == cutlass.BFloat16,
-            )
-        peek_ab_full_status = Boolean(True)
-        if 0 < k_tile_cnt and is_leader_cta:
-            peek_ab_full_status = ab_pipeline.consumer_try_wait(ab_consumer_state)
-        if is_leader_cta:
-            acc_pipeline.producer_acquire(acc_producer_state)
-        for k_tile in cutlass.range(k_tile_cnt, unroll=1):
-            if is_leader_cta:
-                ab_pipeline.consumer_wait(ab_consumer_state, peek_ab_full_status)
-                tcgen05_fence_after_thread_sync()
-                if const_expr(self.blockscaled):  # the stage's scale factors to tmem, as mma()
-                    copy_s2t_sfa(ab_consumer_state.index)
-                    copy_s2t_sfb(ab_consumer_state.index)
-                a_addr = a_base + ab_consumer_state.index * Int32(a_stage_bytes)
-                b_addr = b_base + ab_consumer_state.index * Int32(b_stage_bytes)
-                for k_blk in cutlass.range_constexpr(num_k_blocks):
-                    accumulate = Int32(1)
-                    if const_expr(k_blk == 0):
-                        accumulate = cutlass.min(
-                            k_tile, Int32(1)
-                        )  # the tile's first MMA overwrites
-                    with cute.arch.elect_one():
-                        if const_expr(self.blockscaled):
-                            umma_blockscaled(
-                                tmem_addr,
-                                smem_desc_sw128_k(a_addr + Int32(k_blk * k_blk_bytes)),
-                                smem_desc_sw128_k(b_addr + Int32(k_blk * k_blk_bytes)),
-                                idesc,
-                                tCtSFA[(None, None, k_blk)].iterator.toint(),
-                                tCtSFB[(None, None, k_blk)].iterator.toint(),
-                                accumulate,
-                            )
-                        else:
-                            umma_f16_2sm(
-                                tmem_addr,
-                                smem_desc_sw128_k(a_addr + Int32(k_blk * k_blk_bytes)),
-                                smem_desc_sw128_k(b_addr + Int32(k_blk * k_blk_bytes)),
-                                idesc,
-                                accumulate,
-                            )
-                ab_pipeline.consumer_release(ab_consumer_state)
-            ab_consumer_state.advance()
-            peek_ab_full_status = Boolean(True)
-            if k_tile + 1 < k_tile_cnt and is_leader_cta:
-                peek_ab_full_status = ab_pipeline.consumer_try_wait(ab_consumer_state)
-        if is_leader_cta:
-            acc_pipeline.producer_commit(acc_producer_state)
-        acc_producer_state.advance()
-        return ab_consumer_state, acc_producer_state
+                idesc = instr_desc_f16(
+                    n_inst,
+                    self.mma_tiler[0],
+                    self.a_dtype == cutlass.BFloat16,
+                    self.b_dtype == cutlass.BFloat16,
+                )
+                umma_f16_2sm(tmem_addr, a_desc, b_desc, idesc, accumulate)
 
     @cute.jit
     def mma(
@@ -2908,8 +2842,11 @@ class GemmSm100(GemmTmaBase):
         copy_s2t_sfa: Optional[Callable] = None,
         copy_s2t_sfb: Optional[Callable] = None,
         sf_valid_insts_last_tile: Optional[Int32] = None,
+        # varlen_n: the tile's MMA N (varlen_n_inst); None = the compiled tiled_mma's N.
+        n_inst: Optional[Int32] = None,
     ) -> Tuple[cutlass.pipeline.PipelineState, cutlass.pipeline.PipelineState, cute.TiledMma]:
         blockscaled = const_expr(copy_s2t_sfa is not None)
+        dynamic_n = const_expr(n_inst is not None)
         if const_expr(blockscaled):
             assert all(x is not None for x in (tCtSFA, tCtSFB))
             assert copy_s2t_sfb is not None
@@ -2956,6 +2893,8 @@ class GemmSm100(GemmTmaBase):
                         ab_pipeline.sync_object_full.get_barrier(ab_consumer_state.index),
                         ab_consumer_state.phase,
                     )
+                if const_expr(dynamic_n):
+                    tcgen05_fence_after_thread_sync()
                 #  Copy SFA/SFB from smem to tmem
                 if const_expr(blockscaled):
                     copy_s2t_sfa(ab_consumer_state.index)
@@ -2981,7 +2920,26 @@ class GemmSm100(GemmTmaBase):
                         num_mma_insts = sf_valid_insts_last_tile
                 for k_blk_idx in cutlass.range(num_k_blocks, unroll_full=True):
                     k_blk_coord = (None, None, k_blk_idx, ab_consumer_state.index)
-                    if const_expr(blockscaled):
+                    if const_expr(dynamic_n):
+                        # varlen_n: the same MMA at a runtime N; the tile's first one overwrites
+                        issue = Boolean(True)
+                        if const_expr(skip_sf_pad_insts):
+                            issue = k_blk_idx < num_mma_insts
+                        if issue:
+                            sfa, sfb = None, None
+                            if const_expr(blockscaled):
+                                sfa = tCtSFA[(None, None, k_blk_idx)]
+                                sfb = tCtSFB[(None, None, k_blk_idx)]
+                            self.umma_dynamic_n(
+                                acc,
+                                tCrA[k_blk_coord],
+                                tCrB[k_blk_coord],
+                                n_inst,
+                                cutlass.min(k_tile + k_blk_idx, Int32(1)),
+                                sfa,
+                                sfb,
+                            )
+                    elif const_expr(blockscaled):
                         # Set SFA/SFB tensor to tiled_mma
                         sf_kblock_coord = (None, None, k_blk_idx)
                         if const_expr(skip_sf_pad_insts):

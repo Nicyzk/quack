@@ -1,30 +1,15 @@
 # Copyright (c) 2025, Tri Dao.
 """Runtime-N UMMA for SM100: issue tcgen05.mma.cta_group::2 (kind::f16, kind::mxf8f6f4.block_scale for MXFP8, or
-kind::mxf4nvf4.block_scale.scale_vec::4X for NVFP4) with hand-built descriptors so a varlen_n tile runs its block's
-valid rows (16-granular) without per-size compiled atoms (DeepGEMM's update_instr_desc_with_umma_n). Operands
-K-major, 128 B swizzle, f32 accumulator: bf16 / f16 (one 64-wide k-block is 4 MMAs of K = 16), e4m3 with ue8m0 scales
-per 32 (one 128-wide k-block is 4 MMAs of K = 32) or e2m1 with ue4m3 scales per 16 (one 256-wide k-block is 4 MMAs
-of K = 64; every MMA's K is 32 B of the swizzle row in all three). The smem descriptor encoding was checked against
-the DSL's make_umma_smem_desc (SBO 1024 B, LBO 16 B, version 1, SWIZZLE_128B); the instruction descriptors follow
-cute/arch/mma_sm100_desc.hpp."""
+kind::mxf4nvf4.block_scale.scale_vec::4X for NVFP4) with a hand-built instruction descriptor so a varlen_n tile
+runs its block's valid rows (16-granular) without per-size compiled atoms (DeepGEMM's
+update_instr_desc_with_umma_n). K-major operands, f32 accumulator: bf16 / f16, e4m3 with ue8m0 scales per 32, or
+e2m1 with ue4m3 scales per 16. The smem descriptors are the DSL's (the MMA fragments' own, see
+GemmSm100.umma_dynamic_n); the instruction descriptors follow cute/arch/mma_sm100_desc.hpp."""
 
 from cutlass import Int32, Int64
 import cutlass.cute as cute
 from cutlass.cutlass_dsl import dsl_user_op
 from cutlass._mlir.dialects import llvm
-
-
-@cute.jit
-def smem_desc_sw128_k(smem_addr: Int32) -> Int64:
-    """UMMA smem descriptor for a K-major SW128 tile at smem_addr (bytes): the 8-row x 128 B atoms are 1024 B apart."""
-    desc = Int64((smem_addr >> 4) & Int32(0x3FFF))
-    desc = desc | (
-        Int64(1) << 16
-    )  # leading byte offset (unused for swizzled K-major; the DSL encodes 1)
-    desc = desc | (Int64(1024 >> 4) << 32)  # stride byte offset
-    desc = desc | (Int64(1) << 46)  # descriptor version (sm100)
-    desc = desc | (Int64(2) << 61)  # SWIZZLE_128B
-    return desc
 
 
 @cute.jit
